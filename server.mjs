@@ -133,10 +133,27 @@ async function diagnose(b) {
     } catch(e) {return {name,ok:false,error:e.message,details:e.details??null};}
   }
   const tests=[];
+  // Pin control reads and transfer tests to the same block.
+  const pinnedBalance=uintAt(await rpc('eth_call',[{from:wallet,to:token,data:'0x70a08231'+aw(wallet)},block]));
+  const implementationSlot='0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
+  let implementation, proxyError;
+  try {
+    const storage=await rpc('eth_getStorageAt',[token,implementationSlot,block]);
+    implementation='0x'+storage.slice(-40);
+  } catch(e) { proxyError=e.message; }
+  const neutral='0x1111111111111111111111111111111111111111';
   tests.push(await test('ERC20 transfer from holder to PoolManager',wallet,token,'0xa9059cbb'+aw(poolManager)+word(n),true));
   tests.push(await test('ERC20 transferFrom by Permit2 to PoolManager',PERMIT2,token,'0x23b872dd'+aw(wallet)+aw(poolManager)+word(n),true));
   tests.push(await test('Permit2 transferFrom by router to PoolManager',ROUTER,PERMIT2,'0x36c78516'+aw(wallet)+aw(poolManager)+word(n)+aw(token)));
-  return {state,amountRaw:n.toString(),poolManager,block,allowances:{erc20Sufficient:BigInt(state.erc20Allowance)>=n,permit2Sufficient:BigInt(state.permit2Allowance)>=n,permit2Unexpired:state.permit2Expiration>state.blockTimestamp},tests,warning:'Read-only isolated calls, not a full swap. Contract callers are simulated; tx.origin/context may differ from a real routed swap. No tokens moved. Never broadcast these diagnostic calls.'};
+  for(const [label,recipient] of [['neutral address',neutral],['self',wallet],['PoolManager',poolManager]]) {
+    for(const [size,quantity] of [['zero',0n],['one base unit',1n],['requested amount',n]]) {
+      tests.push(await test('Control: '+size+' transfer to '+label,wallet,token,'0xa9059cbb'+aw(recipient)+word(quantity),true));
+    }
+  }
+  let trace;
+  try {trace=await rpc('debug_traceCall',[{from:wallet,to:token,data:'0xa9059cbb'+aw(poolManager)+word(n)},block,{tracer:'callTracer'}]);}
+  catch(e){trace={unavailable:true,error:e.message,details:e.details??null};}
+  return {state,amountRaw:n.toString(),poolManager,block,pinnedBalanceRaw:pinnedBalance.toString(),implementation,proxyError,allowances:{erc20Sufficient:BigInt(state.erc20Allowance)>=n,permit2Sufficient:BigInt(state.permit2Allowance)>=n,permit2Unexpired:state.permit2Expiration>state.blockTimestamp},tests,trace,warning:'Read-only isolated calls, not a full swap. Contract callers are simulated; tx.origin/context may differ from a real routed swap. No tokens moved. Never broadcast these diagnostic calls, including neutral-address transfers.'};
 }
 async function txInfo(hash) {
   if (typeof hash!=='string'||!/^0x[0-9a-f]{64}$/i.test(hash)) fail('Invalid transaction hash');
