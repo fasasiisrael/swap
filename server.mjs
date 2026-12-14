@@ -128,16 +128,37 @@ async function txInfo(hash) {
   }
   return {transaction,receipt,trace};
 }
-const PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Robinhood Swap Lab</title><style>body{font:16px system-ui;max-width:720px;margin:32px auto;padding:0 16px}label{display:block;margin:14px 0}input{box-sizing:border-box;width:100%;padding:10px}button{padding:12px;margin:5px 4px 5px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:12px;color:#111}small{display:block}</style><h1>Robinhood Swap Lab</h1><p>V4 token to native ETH. Every transaction is separate; no private keys or automatic broadcasting. Quotes are not guaranteed exits.</p><label>Wallet <input id="wallet" placeholder="Connect or enter public address"></label><button id="connect">Connect wallet</button><label>Token contract <input id="token" placeholder="0x…"></label><label>Amount (human units) <input id="amount" value="5000"></label><label>Slippage (%) <input id="slippage" value="2.5" type="number" min=".1" max="3" step=".1"></label><button id="inspect">Inspect balances</button><button id="plan">Quote & simulate next step</button><button id="send" disabled>Review next transaction in wallet</button><p id="status"></p><pre id="result"></pre><script>
+const PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Robinhood Swap Lab</title><style>body{font:16px system-ui;max-width:720px;margin:32px auto;padding:0 16px}label{display:block;margin:14px 0}input{box-sizing:border-box;width:100%;padding:10px}button{padding:12px;margin:5px 4px 5px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:12px;color:#111}small{display:block}</style><h1>Robinhood Swap Lab</h1><p>V4 token to native ETH. Every transaction is separate; no private keys or automatic broadcasting. Quotes are not guaranteed exits.</p><label>Wallet <input id="wallet" placeholder="Connect or enter public address"></label><button id="connect">Connect wallet / switch to Robinhood</button><label>Token contract <input id="token" placeholder="0x…"></label><label>Amount (human units) <input id="amount" value="5000"></label><label>Slippage (%) <input id="slippage" value="2.5" type="number" min=".1" max="3" step=".1"></label><button id="inspect">Inspect balances</button><button id="plan">Quote & simulate next step</button><button id="send" disabled>Review next transaction in wallet</button><p id="status"></p><pre id="result"></pre><script>
 let current=null,generated=0;
 const el=id=>document.getElementById(id), get=id=>el(id).value.trim();
 const show=x=>{el('result').textContent=JSON.stringify(x,null,2)};
 const reset=()=>{current=null;el('send').disabled=true};
 for(const id of ['wallet','token','amount','slippage'])el(id).addEventListener('input',reset);
 async function post(path,b){const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)});const j=await r.json();show(j);if(!r.ok)throw Error(j.error||'Request failed');return j}
-async function walletReady(){if(!window.ethereum)throw Error('Open in a wallet browser or desktop with an injected wallet');const accounts=await ethereum.request({method:'eth_requestAccounts'});if(!accounts.length)throw Error('No wallet');if(Number(await ethereum.request({method:'eth_chainId'}))!==4663)throw Error('Select Robinhood Chain in your wallet');return accounts[0]}
+const robinhoodChain={chainId:'0x1237',chainName:'Robinhood Chain',nativeCurrency:{name:'Ether',symbol:'ETH',decimals:18},rpcUrls:['https://rpc.mainnet.chain.robinhood.com/'],blockExplorerUrls:['https://robinhoodchain.blockscout.com/']};
+async function walletReady(allowSwitch=false){
+  const provider=window.ethereum;
+  if(!provider)throw Error('Install the MetaMask or Rabby desktop extension, or open this app in a wallet browser. MetaMask web alone does not inject a wallet provider.');
+  const accounts=await provider.request({method:'eth_requestAccounts'});
+  if(!accounts.length)throw Error('No wallet account connected');
+  if(Number(await provider.request({method:'eth_chainId'}))!==4663){
+    if(!allowSwitch)throw Error('Wrong network. Click Connect wallet to switch to Robinhood Chain, then generate a fresh plan.');
+    try{await provider.request({method:'wallet_switchEthereumChain',params:[{chainId:robinhoodChain.chainId}]});}
+    catch(e){
+      if(Number(e.code)!==4902)throw e;
+      await provider.request({method:'wallet_addEthereumChain',params:[robinhoodChain]});
+      if(Number(await provider.request({method:'eth_chainId'}))!==4663)await provider.request({method:'wallet_switchEthereumChain',params:[{chainId:robinhoodChain.chainId}]});
+    }
+  }
+  if(Number(await provider.request({method:'eth_chainId'}))!==4663)throw Error('Network switch not confirmed');
+  const selected=await provider.request({method:'eth_accounts'});
+  if(!selected.length)throw Error('No wallet account connected');
+  return selected[0];
+}
+window.ethereum?.on?.('chainChanged',()=>{reset();el('status').textContent='Network changed. Connect wallet and generate a fresh plan.'});
+window.ethereum?.on?.('accountsChanged',()=>{reset();el('status').textContent='Account changed. Connect wallet and generate a fresh plan.'});
 function run(fn){return async()=>{try{el('status').textContent='Working…';await fn();el('status').textContent='Done';}catch(e){el('status').textContent=e.message;}}}
-el('connect').onclick=run(async()=>{reset();el('wallet').value=await walletReady()});
+el('connect').onclick=run(async()=>{reset();el('wallet').value=await walletReady(true)});
 el('inspect').onclick=run(async()=>{reset();await post('/inspect',{wallet:get('wallet'),token:get('token')})});
 el('plan').onclick=run(async()=>{reset();const p=await post('/plan',{wallet:get('wallet'),token:get('token'),amount:get('amount'),slippage:get('slippage')});if(p.simulation.ok&&p.transaction){current=p;generated=Date.now();el('send').disabled=false}});
 el('send').onclick=run(async()=>{const p=current;reset();if(!p||Date.now()-generated>60000)throw Error('Plan expired: quote again');const account=await walletReady();if(account.toLowerCase()!==p.transaction.from.toLowerCase())throw Error('Wallet mismatch');if(!confirm('Review '+p.kind+' in your wallet. Continue only if wallet simulation and details are correct.'))return;const {chainId,...t}=p.transaction;const hash=await ethereum.request({method:'eth_sendTransaction',params:[t]});show({hash,message:'Wait for confirmation in your wallet, then quote & simulate again. Never repeat a pending transaction.'})});
