@@ -117,6 +117,27 @@ async function plan(b) {
   const simulation=await probe(next);
   return {state,quote,kind,simulation,transaction:simulation.ok?next:null,warning:'A successful simulation is not a guarantee. Review in wallet. Replan after each confirmed transaction.'};
 }
+async function diagnose(b) {
+  const wallet=address(b.wallet), token=address(b.token);
+  const state=await inspect(wallet,token);
+  const n=amountUnits(b.amount,state.decimals);
+  if(n>BigInt(state.balanceRaw))fail('Insufficient balance',state);
+  const poolManager='0x8366a39cc670b4001a1121b8f6a443a643e40951';
+  const block=await rpc('eth_blockNumber');
+  // Calls only. No signing, no transaction broadcast, no state changes.
+  async function test(name,from,to,data,returnsBool=false) {
+    try {
+      const result=await rpc('eth_call',[{from,to,data,value:'0x0'},block]);
+      if(returnsBool && result!=='0x' && uintAt(result)!==1n) return {name,ok:false,result,error:'ERC20 returned false or non-standard result'};
+      return {name,ok:true,result};
+    } catch(e) {return {name,ok:false,error:e.message,details:e.details??null};}
+  }
+  const tests=[];
+  tests.push(await test('ERC20 transfer from holder to PoolManager',wallet,token,'0xa9059cbb'+aw(poolManager)+word(n),true));
+  tests.push(await test('ERC20 transferFrom by Permit2 to PoolManager',PERMIT2,token,'0x23b872dd'+aw(wallet)+aw(poolManager)+word(n),true));
+  tests.push(await test('Permit2 transferFrom by router to PoolManager',ROUTER,PERMIT2,'0x36c78516'+aw(wallet)+aw(poolManager)+word(n)+aw(token)));
+  return {state,amountRaw:n.toString(),poolManager,block,allowances:{erc20Sufficient:BigInt(state.erc20Allowance)>=n,permit2Sufficient:BigInt(state.permit2Allowance)>=n,permit2Unexpired:state.permit2Expiration>state.blockTimestamp},tests,warning:'Read-only isolated calls, not a full swap. Contract callers are simulated; tx.origin/context may differ from a real routed swap. No tokens moved. Never broadcast these diagnostic calls.'};
+}
 async function txInfo(hash) {
   if (typeof hash!=='string'||!/^0x[0-9a-f]{64}$/i.test(hash)) fail('Invalid transaction hash');
   await checkChain();
@@ -128,7 +149,7 @@ async function txInfo(hash) {
   }
   return {transaction,receipt,trace};
 }
-const PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Robinhood Swap Lab</title><style>body{font:16px system-ui;max-width:720px;margin:32px auto;padding:0 16px}label{display:block;margin:14px 0}input{box-sizing:border-box;width:100%;padding:10px}button{padding:12px;margin:5px 4px 5px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:12px;color:#111}small{display:block}</style><h1>Robinhood Swap Lab</h1><p>V4 token to native ETH. Every transaction is separate; no private keys or automatic broadcasting. Quotes are not guaranteed exits.</p><label>Wallet <input id="wallet" placeholder="Connect or enter public address"></label><button id="connect">Connect wallet / switch to Robinhood</button><label>Token contract <input id="token" placeholder="0x…"></label><label>Amount (human units) <input id="amount" value="5000"></label><label>Slippage (%) <input id="slippage" value="2.5" type="number" min=".1" max="3" step=".1"></label><button id="inspect">Inspect balances</button><button id="plan">Quote & simulate next step</button><button id="send" disabled>Review next transaction in wallet</button><p id="status"></p><pre id="result"></pre><script>
+const PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Robinhood Swap Lab</title><style>body{font:16px system-ui;max-width:720px;margin:32px auto;padding:0 16px}label{display:block;margin:14px 0}input{box-sizing:border-box;width:100%;padding:10px}button{padding:12px;margin:5px 4px 5px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:12px;color:#111}small{display:block}</style><h1>Robinhood Swap Lab</h1><p>V4 token to native ETH. Every transaction is separate; no private keys or automatic broadcasting. Quotes are not guaranteed exits.</p><label>Wallet <input id="wallet" placeholder="Connect or enter public address"></label><button id="connect">Connect wallet / switch to Robinhood</button><label>Token contract <input id="token" placeholder="0x…"></label><label>Amount (human units) <input id="amount" value="5000"></label><label>Slippage (%) <input id="slippage" value="2.5" type="number" min=".1" max="3" step=".1"></label><button id="inspect">Inspect balances</button><button id="diagnose">Diagnose transfer failure (read-only)</button><button id="plan">Quote & simulate next step</button><button id="send" disabled>Review next transaction in wallet</button><p id="status"></p><pre id="result"></pre><script>
 let current=null,generated=0;
 const el=id=>document.getElementById(id), get=id=>el(id).value.trim();
 const show=x=>{el('result').textContent=JSON.stringify(x,null,2)};
@@ -159,6 +180,7 @@ window.ethereum?.on?.('chainChanged',()=>{reset();el('status').textContent='Netw
 window.ethereum?.on?.('accountsChanged',()=>{reset();el('status').textContent='Account changed. Connect wallet and generate a fresh plan.'});
 function run(fn){return async()=>{try{el('status').textContent='Working…';await fn();el('status').textContent='Done';}catch(e){el('status').textContent=e.message;}}}
 el('connect').onclick=run(async()=>{reset();el('wallet').value=await walletReady(true)});
+el('diagnose').onclick=run(async()=>{reset();await post('/diagnose',{wallet:get('wallet'),token:get('token'),amount:get('amount')})});
 el('inspect').onclick=run(async()=>{reset();await post('/inspect',{wallet:get('wallet'),token:get('token')})});
 el('plan').onclick=run(async()=>{reset();const p=await post('/plan',{wallet:get('wallet'),token:get('token'),amount:get('amount'),slippage:get('slippage')});if(p.simulation.ok&&p.transaction){current=p;generated=Date.now();el('send').disabled=false}});
 el('send').onclick=run(async()=>{const p=current;reset();if(!p||Date.now()-generated>60000)throw Error('Plan expired: quote again');const account=await walletReady();if(account.toLowerCase()!==p.transaction.from.toLowerCase())throw Error('Wallet mismatch');if(!confirm('Review '+p.kind+' in your wallet. Continue only if wallet simulation and details are correct.'))return;const {chainId,...t}=p.transaction;const hash=await ethereum.request({method:'eth_sendTransaction',params:[t]});show({hash,message:'Wait for confirmation in your wallet, then quote & simulate again. Never repeat a pending transaction.'})});
@@ -182,6 +204,7 @@ export function start() {
       if(req.method==='GET'&&req.url==='/health')return send(200,{chainId:CHAIN,apiKeyConfigured:!!process.env.UNISWAP_API_KEY});
       if(req.method!=='POST')return send(404,{error:'Not found'});
       const b=await body(req);
+      if(req.url==='/diagnose')return send(200,await diagnose(b));
       if(req.url==='/inspect')return send(200,await inspect(address(b.wallet),address(b.token)));
       if(req.url==='/plan')return send(200,await plan(b));
       if(req.url==='/transaction')return send(200,await txInfo(b.hash));
